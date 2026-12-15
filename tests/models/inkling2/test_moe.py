@@ -60,6 +60,9 @@ if _is_rocm:
     from vllm.models.inkling2.amd.ops.linear import linear_k_groups
     from vllm.models.inkling2.amd.ops.mxfp8 import mxfp8_quantize
     from vllm.models.inkling2.amd.ops.nvfp4 import nvfp4_quantize
+    from vllm.platforms.rocm import on_gfx950
+
+    _on_gfx950 = on_gfx950()
 else:
     import vllm.models.inkling2.nvidia.moe as moe_module
     import vllm.models.inkling2.nvidia.ops.activation as _activation
@@ -71,6 +74,7 @@ else:
 
     nvfp4_bmm = None
     nvfp4_ops = None
+    _on_gfx950 = False
 _div_rn = _activation._div_rn
 _sigmoid_approx = _activation._sigmoid_approx
 swiglu_quantize = _activation.swiglu_quantize
@@ -382,11 +386,9 @@ def test_bmm_matches_dequantized_matmul(
     )
 
 
-def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
-    assert nvfp4_bmm is not None
-    plan = bmm_module.expert_plan(sum(counts), 1, len(counts), tile)
-    act = torch.randn(plan.rows, k, device="cuda").bfloat16()
-    expert_scale = torch.rand(len(counts), device="cuda") + 0.5 if nvfp4 else None
+def _expert_tiles(counts, tile, plan):
+    """`moe.route`'s tile metadata for `counts` rows per expert, and each
+    routed row's (layout row, expert)."""
     experts, limits, rows, start = [], [], [], 0
     for expert, count in enumerate(counts):
         for t in range(-(-count // tile)):
@@ -401,6 +403,15 @@ def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
         dtype=torch.int32,
         device="cuda",
     )
+    return tiles, rows
+
+
+def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
+    assert nvfp4_bmm is not None
+    plan = bmm_module.expert_plan(sum(counts), 1, len(counts), tile)
+    act = torch.randn(plan.rows, k, device="cuda").bfloat16()
+    expert_scale = torch.rand(len(counts), device="cuda") + 0.5 if nvfp4 else None
+    tiles, rows = _expert_tiles(counts, tile, plan)
     # Layout rows read reversed activation rows, as a gather.
     row_index = torch.arange(plan.rows, device="cuda").flip(0).int()
     out = nvfp4_bmm.bmm_a16(
@@ -425,6 +436,67 @@ def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
     torch.testing.assert_close(
         out[index].float(), ref, atol=1e-3 * ref.abs().max().item(), rtol=1e-2
     )
+
+
+@pytest.mark.skipif(not _is_rocm, reason="The a16 expert GEMM is ROCm's")
+@pytest.mark.parametrize("tile", [16, 32, 64, 128, 256])
+def test_a16_mma_config_tunes_nvfp4_on_gfx950_only(tile: int):
+    assert nvfp4_bmm is not None
+    stock = dict(BM=min(tile, 64), BN=64, BK=128, num_warps=4, num_stages=2)
+    assert nvfp4_bmm.mma_config(tile, nvfp4=False, gfx950=True) == stock
+    assert nvfp4_bmm.mma_config(tile, nvfp4=True, gfx950=False) == stock
+    tuned = nvfp4_bmm.mma_config(tile, nvfp4=True, gfx950=True)
+    if tile >= 128:
+        assert tuned == dict(BM=tile, BN=64, BK=128, num_warps=8, num_stages=2)
+    elif tile == 64:
+        assert tuned == dict(BM=64, BN=128, BK=128, num_warps=4, num_stages=1)
+    else:
+        assert tuned == stock
+
+
+@pytest.mark.skipif(not _is_rocm, reason="The a16 expert GEMM is ROCm's")
+def test_a16_cvt_mode_needs_gfx950_nvfp4_and_words():
+    assert nvfp4_bmm is not None
+    cvt_mode = nvfp4_bmm.cvt_mode
+    assert cvt_mode(64, nvfp4=True, gfx950=True, word_aligned=True) == 2
+    assert cvt_mode(128, nvfp4=True, gfx950=True, word_aligned=True) == 1
+    assert cvt_mode(64, nvfp4=False, gfx950=True, word_aligned=True) == 0
+    assert cvt_mode(64, nvfp4=True, gfx950=False, word_aligned=True) == 0
+    assert cvt_mode(64, nvfp4=True, gfx950=True, word_aligned=False) == 0
+
+
+@pytest.mark.skipif(not _on_gfx950, reason="The packed e2m1 converts are gfx950's")
+@pytest.mark.parametrize("tile", [16, 64, 128, 256])
+@pytest.mark.parametrize("n,k", [(256, 1024), (2304, 1152), (1152, 2304)])
+def test_a16_cvt_decode_is_bit_identical(tile: int, n: int, k: int):
+    """The gfx950 converts (to bf16 and to f32 pairs) decode NVFP4 weights to
+    the integer decode's values, so the GEMM's outputs are bit-identical."""
+    assert nvfp4_bmm is not None
+    torch.manual_seed(0)
+    counts = [257, 0, 129, 1]
+    weight, weight_scale = random_nvfp4(len(counts), n, k)
+    plan = bmm_module.expert_plan(sum(counts), 1, len(counts), tile)
+    act = torch.randn(plan.rows, k, device="cuda").bfloat16()
+    expert_scale = torch.rand(len(counts), device="cuda") + 0.5
+    tiles, rows = _expert_tiles(counts, tile, plan)
+    index = torch.tensor([r for r, _ in rows], device="cuda")
+
+    def run(cvt: int) -> torch.Tensor:
+        out = nvfp4_bmm.bmm_a16(
+            act,
+            weight,
+            weight_scale,
+            expert_scale,
+            tiles,
+            plan,
+            max_rows=max(counts),
+            config={"CVT": cvt},
+        )
+        return out[index]
+
+    stock = run(nvfp4_bmm.CVT_NONE.value)
+    assert torch.equal(run(nvfp4_bmm.CVT_BF16.value), stock)
+    assert torch.equal(run(nvfp4_bmm.CVT_F32.value), stock)
 
 
 @pytest.mark.skipif(

@@ -17,11 +17,13 @@ row-major.
 
 With bf16 activations (`bmm_a16`), the weights (NVFP4, or MXFP8 with a
 ue8m0 scale per 32) are decoded to bf16, also exactly, and each row is
-scaled by its expert's outer weight scale.
+scaled by its expert's outer weight scale. On gfx950, NVFP4 weights are
+decoded by its packed e2m1 converts, to the same values.
 """
 
 import torch
 
+from vllm.platforms.rocm import on_gfx950
 from vllm.triton_utils import tl, triton
 
 from .triton_bmm import ExpertPlan
@@ -72,6 +74,105 @@ def _dequant_mxfp8(values, exponents, ROWS: tl.constexpr, BK: tl.constexpr):
     return (values.to(tl.float32) * tl.reshape(scales, (ROWS, BK))).to(tl.bfloat16)
 
 
+# gfx950 converts of packed e2m1 (`v_cvt_scalef32_pk_bf16_fp4`,
+# `v_cvt_scalef32_pk_f32_fp4`), four per uint32 word of 8 values: byte b
+# (`op_sel` byte select b) gives values 2b (its low nibble, the low half of
+# the result) and 2b + 1. The converts apply their f32 scale operand as a
+# power of two only, so they run at scale 1.0 and the e4m3 block scale is an
+# fp32 multiply: e2m1 x e4m3 has at most 6 significant bits, so the product
+# and its bf16 cast are exact, and the values equal `_dequant`'s.
+
+
+@triton.jit
+def _cvt_fp4_bf16(words):
+    one = tl.full(words.shape, 1.0, tl.float32)
+    return tl.inline_asm_elementwise(
+        "v_cvt_scalef32_pk_bf16_fp4 $0, $4, $5\n"
+        "v_cvt_scalef32_pk_bf16_fp4 $1, $4, $5 op_sel:[1,0,0]\n"
+        "v_cvt_scalef32_pk_bf16_fp4 $2, $4, $5 op_sel:[0,1,0]\n"
+        "v_cvt_scalef32_pk_bf16_fp4 $3, $4, $5 op_sel:[1,1,0]",
+        "=&v,=&v,=&v,=&v,v,v",
+        [words, one],
+        dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _cvt_fp4_f32(words):
+    one = tl.full(words.shape, 1.0, tl.float32)
+    return tl.inline_asm_elementwise(
+        "v_cvt_scalef32_pk_f32_fp4 $0, $4, $5\n"
+        "v_cvt_scalef32_pk_f32_fp4 $1, $4, $5 op_sel:[1,0,0]\n"
+        "v_cvt_scalef32_pk_f32_fp4 $2, $4, $5 op_sel:[0,1,0]\n"
+        "v_cvt_scalef32_pk_f32_fp4 $3, $4, $5 op_sel:[1,1,0]",
+        "=&v,=&v,=&v,=&v,v,v",
+        [words, one],
+        dtype=(tl.uint64, tl.uint64, tl.uint64, tl.uint64),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _bf16_lo(pair):
+    return (pair & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
+def _bf16_hi(pair):
+    return (pair >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
+def _f32_lo(pair):
+    return (pair & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _f32_hi(pair):
+    return (pair >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _dequant_cvt(
+    words, scales, ROWS: tl.constexpr, BK: tl.constexpr, F32: tl.constexpr
+):
+    """bf16 `(ROWS, BK)` values of uint32 words `(ROWS, BK // 8)` of packed
+    e2m1 (8 values each, the low nibble first) with e4m3 scales
+    `(ROWS, BK // 16)`, by the gfx950 converts: to f32 pairs with `F32`
+    (fewer instructions), else to bf16 pairs (fewer registers). The joins
+    order the values 8 * word + 2 * byte + nibble."""
+    if F32:
+        r0, r1, r2, r3 = _cvt_fp4_f32(words)
+        lo = tl.join(
+            tl.join(_f32_lo(r0), _f32_lo(r2)), tl.join(_f32_lo(r1), _f32_lo(r3))
+        )
+        hi = tl.join(
+            tl.join(_f32_hi(r0), _f32_hi(r2)), tl.join(_f32_hi(r1), _f32_hi(r3))
+        )
+        values = tl.reshape(tl.join(lo, hi), (ROWS, BK))
+    else:
+        r0, r1, r2, r3 = _cvt_fp4_bf16(words)
+        lo = tl.join(
+            tl.join(_bf16_lo(r0), _bf16_lo(r2)), tl.join(_bf16_lo(r1), _bf16_lo(r3))
+        )
+        hi = tl.join(
+            tl.join(_bf16_hi(r0), _bf16_hi(r2)), tl.join(_bf16_hi(r1), _bf16_hi(r3))
+        )
+        values = tl.reshape(tl.join(lo, hi), (ROWS, BK)).to(tl.float32)
+    scales = tl.broadcast_to(scales.to(tl.float32)[:, :, None], (ROWS, BK // 16, 16))
+    return (values * tl.reshape(scales, (ROWS, BK))).to(tl.bfloat16)
+
+
+# `_a16_gemm_kernel`'s NVFP4 weight decode: integer bit operations
+# (`_dequant`), or the gfx950 converts to bf16 or f32 pairs (`_dequant_cvt`).
+CVT_NONE = tl.constexpr(0)
+CVT_BF16 = tl.constexpr(1)
+CVT_F32 = tl.constexpr(2)
+
+
 @triton.jit(do_not_specialize=["max_ctas"])
 def _a16_gemm_kernel(
     Act,
@@ -90,6 +191,7 @@ def _a16_gemm_kernel(
     BK: tl.constexpr,
     GATHER: tl.constexpr,
     NVFP4: tl.constexpr,
+    CVT: tl.constexpr,
 ):
     tile = tl.program_id(0)
     if tile >= tl.load(Tiles + 2 * max_ctas):
@@ -108,7 +210,21 @@ def _a16_gemm_kernel(
     for k in range(K // BK):
         kk = k * BK + tl.arange(0, BK)
         a = tl.load(Act + src[:, None] * K + kk[None, :], valid[:, None], other=0.0)
-        if NVFP4:
+        if NVFP4 and CVT != CVT_NONE:
+            words = k * (BK // 8) + tl.arange(0, BK // 8)
+            groups = k * (BK // 16) + tl.arange(0, BK // 16)
+            w = tl.load(
+                Weight.to(tl.pointer_type(tl.uint32))
+                + w_rows[:, None] * (K // 8)
+                + words[None, :],
+                col_mask[:, None],
+            )
+            w_scale = tl.load(
+                WeightScale + w_rows[:, None] * (K // 16) + groups[None, :],
+                col_mask[:, None],
+            )
+            w = _dequant_cvt(w, w_scale, BN, BK, CVT == CVT_F32)
+        elif NVFP4:
             packed = k * (BK // 2) + tl.arange(0, BK // 2)
             groups = k * (BK // 16) + tl.arange(0, BK // 16)
             w = tl.load(
@@ -225,6 +341,30 @@ def _a16_gemv_kernel(
 GEMV_MAX_ROWS = 4
 
 
+def mma_config(tile: int, nvfp4: bool, gfx950: bool) -> dict:
+    """`_a16_gemm_kernel`'s block config for a token tile. On gfx950, NVFP4
+    weights take tuned configs for the tiles of decode with speculative
+    tokens (64) and of prefill (128 and 256): there the weight decode, not
+    the MMA, bounds the kernel."""
+    if nvfp4 and gfx950:
+        if tile >= 128:
+            # BM covers the tile: each weight block is decoded once per tile.
+            return dict(BM=tile, BN=64, BK=128, num_warps=8, num_stages=2)
+        if tile == 64:
+            return dict(BM=64, BN=128, BK=128, num_warps=4, num_stages=1)
+    return dict(BM=min(max(tile, 16), 64), BN=64, BK=128, num_warps=4, num_stages=2)
+
+
+def cvt_mode(block_m: int, nvfp4: bool, gfx950: bool, word_aligned: bool) -> int:
+    """`_a16_gemm_kernel`'s NVFP4 weight decode: the gfx950 converts when
+    the packed weights load as uint32 words (`word_aligned`), to f32 pairs
+    up to BM 64 and to bf16 pairs above, where the f32 pairs' registers
+    cost more."""
+    if not (nvfp4 and gfx950 and word_aligned):
+        return CVT_NONE.value
+    return CVT_F32.value if block_m <= 64 else CVT_BF16.value
+
+
 def bmm_a16(
     act: torch.Tensor,
     weight: torch.Tensor,
@@ -262,7 +402,9 @@ def bmm_a16(
             cfg["num_warps"] = 2 if rows == 1 else 1
         cfg["num_stages"] = 1
     else:
-        cfg = dict(BM=min(max(tile, 16), 64), BN=64, BK=128, num_warps=4, num_stages=2)
+        cfg = mma_config(tile, nvfp4, on_gfx950())
+        word_aligned = k % 8 == 0 and weight.data_ptr() % 4 == 0
+        cfg["CVT"] = cvt_mode(cfg["BM"], nvfp4, on_gfx950(), word_aligned)
     cfg.update(config or {})
     assert k % cfg["BK"] == 0
     common = dict(
@@ -283,7 +425,7 @@ def bmm_a16(
         _a16_gemv_kernel[grid](*args, ROWS=rows, **common)
     else:
         grid = (plan.max_ctas, triton.cdiv(tile, cfg["BM"]), triton.cdiv(n, cfg["BN"]))
-        _a16_gemm_kernel[grid](*args, BM=cfg["BM"], **common)
+        _a16_gemm_kernel[grid](*args, BM=cfg["BM"], CVT=cfg["CVT"], **common)
     return out
 
 
