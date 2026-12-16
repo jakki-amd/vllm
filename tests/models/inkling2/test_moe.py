@@ -50,9 +50,11 @@ route_module: ModuleType
 bmm_module: ModuleType
 nvfp4_bmm: ModuleType | None
 nvfp4_ops: ModuleType | None
+flydsl_moe: ModuleType | None
 if _is_rocm:
     import vllm.models.inkling2.amd.moe as moe_module
     import vllm.models.inkling2.amd.ops.activation as _activation
+    import vllm.models.inkling2.amd.ops.flydsl_moe as flydsl_moe
     import vllm.models.inkling2.amd.ops.moe as route_module
     import vllm.models.inkling2.amd.ops.nvfp4 as nvfp4_ops
     import vllm.models.inkling2.amd.ops.nvfp4_bmm as nvfp4_bmm
@@ -74,6 +76,7 @@ else:
 
     nvfp4_bmm = None
     nvfp4_ops = None
+    flydsl_moe = None
     _on_gfx950 = False
 _div_rn = _activation._div_rn
 _sigmoid_approx = _activation._sigmoid_approx
@@ -1021,6 +1024,7 @@ def test_new_token_counts_reuse_compiled_kernels(dist_init, fmt: str, a16: bool)
     compile kernels, seconds per prefill)."""
     moe = _build_moe(fmt, _random_moe_weights(fmt), a16)
     assert nvfp4_bmm is not None and nvfp4_ops is not None
+    assert flydsl_moe is not None
     kernels = [
         route_module._fused_route_kernel,
         route_module._route_tokens_kernel,
@@ -1030,6 +1034,8 @@ def test_new_token_counts_reuse_compiled_kernels(dist_init, fmt: str, a16: bool)
         nvfp4_bmm._a16_gemm_kernel,
         nvfp4_bmm._a16_gemv_kernel,
         nvfp4_bmm._nvfp4_gemm_kernel,
+        flydsl_moe._sorted_tiles_kernel,
+        flydsl_moe._sorted_rows_kernel,
     ]
 
     def compiled() -> int:
@@ -1261,3 +1267,118 @@ def test_rocm_activation_override(dist_init, monkeypatch):
     ):
         with pytest.raises(ValueError):
             build_a16("nvfp4", bad_spec, prefix="model.layers.0.mlp")
+
+
+requires_flydsl_nvfp4 = pytest.mark.skipif(
+    flydsl_moe is None or flydsl_moe.aiter_a16() is None,
+    reason="Needs gfx950 and an AITER FlyDSL a16w4 MoE that takes NVFP4",
+)
+
+
+def _a16_nvfp4_moe_routed(tokens: int):
+    moe = _build_moe("nvfp4", _random_moe_weights("nvfp4"), a16=True)
+    x = torch.randn(tokens, 512, device="cuda").bfloat16()
+    plan = moe.experts.plan(tokens)
+    routing, _ = _route(moe, x, plan)
+    return moe.experts, x, plan, routing
+
+
+@pytest.mark.skipif(not _on_gfx950, reason="The FlyDSL MoE path is gfx950's")
+@pytest.mark.parametrize("tokens", [768, 3000])
+def test_flydsl_sorted_layout_matches_route(dist_init, tokens: int):
+    """Each routed (token, slot) row of `route` keeps its place within its
+    expert's rows of the FlyDSL layout, each expert padded to 64 rows, with
+    its expert scales and routing weight."""
+    assert flydsl_moe is not None
+    experts, _, plan, (src2dst, gammas, _, tiles) = _a16_nvfp4_moe_routed(tokens)
+    bm = 64
+    layout = flydsl_moe.sorted_layout(
+        src2dst,
+        gammas,
+        tiles,
+        plan,
+        8,
+        tokens,
+        experts.num_experts,
+        experts.w13_expert_scale,
+        experts.w2_expert_scale,
+        bm,
+    )
+    m, tile = plan.max_ctas, plan.tile
+    tile_list = tiles.tolist()
+    starts, eids, total = [], [], 0
+    for t in range(tile_list[2 * m]):
+        rows = tile_list[m + t] - t * tile
+        starts.append(total)
+        padded = -(-rows // bm) * bm
+        eids += [tile_list[t]] * (padded // bm)
+        total += padded
+    assert layout["cumsum"].item() == total
+    assert layout["eids"][: total // bm].tolist() == eids
+
+    ids = torch.full((total,), tokens, dtype=torch.int32)
+    row_scale = torch.zeros(total, 2)
+    sw2 = torch.zeros(total)
+    es13, es2 = experts.w13_expert_scale.cpu(), experts.w2_expert_scale.cpu()
+    gammas = gammas.cpu()
+    for p, dst in enumerate(src2dst.tolist()):
+        t = dst // tile
+        row = starts[t] + dst - t * tile
+        ids[row] = (p // 8) | (p % 8) << 24
+        row_scale[row] = torch.stack([es13[tile_list[t]], gammas[dst]])
+        sw2[row] = es2[tile_list[t]]
+    routed = ids != tokens
+    assert torch.equal(layout["ids"][:total].cpu(), ids)
+    assert torch.equal(layout["row_scale"][:total].cpu()[routed], row_scale[routed])
+    assert torch.equal(layout["sw2"][:total].cpu()[routed], sw2[routed])
+    assert torch.equal(
+        layout["src_row"].cpu(), torch.arange(src2dst.numel(), dtype=torch.int32)
+    )
+
+
+@requires_flydsl_nvfp4
+@pytest.mark.parametrize("tokens", [768, 3000, 4097])
+def test_flydsl_moe_matches_triton_path(dist_init, monkeypatch, tokens: int):
+    """The FlyDSL experts round where the Triton path does, so only the
+    accumulation order and tanh/exp2 differ: within bf16 rounding. Buffers
+    start as NaN, so unwritten rows that are read would show up."""
+    assert flydsl_moe is not None
+    experts, x, plan, routing = _a16_nvfp4_moe_routed(tokens)
+    assert flydsl_moe.eligible(experts, x, plan)
+    monkeypatch.setattr(torch, "empty", _nan_filled(torch.empty))
+    monkeypatch.setattr(torch.Tensor, "new_empty", _nan_filled(torch.Tensor.new_empty))
+    out = experts(x, routing, None, plan)
+    monkeypatch.setattr(flydsl_moe, "eligible", lambda *args: False)
+    expected = experts(x, routing, None, plan)
+    assert not out.isnan().any()
+    rtol = 2 * torch.finfo(torch.bfloat16).eps
+    atol = rtol * expected.abs().max().item()
+    torch.testing.assert_close(out, expected, rtol=rtol, atol=atol)
+
+
+@pytest.mark.skipif(not _is_rocm, reason="The FlyDSL MoE path is ROCm's")
+def test_flydsl_moe_takes_large_a16_nvfp4_batches_only(dist_init, monkeypatch):
+    """Only NVFP4 experts with bf16 activations, from MIN_TOKENS tokens on,
+    with an AITER that takes NVFP4, run on FlyDSL."""
+    assert flydsl_moe is not None
+    monkeypatch.setattr(flydsl_moe, "aiter_a16", lambda: object())
+    experts = _build_moe("nvfp4", _random_moe_weights("nvfp4"), a16=True).experts
+
+    def eligible(tokens: int) -> bool:
+        x = torch.empty(tokens, 512, device="cuda").bfloat16()
+        return flydsl_moe.eligible(experts, x, experts.plan(tokens))
+
+    min_tokens = flydsl_moe.MIN_TOKENS
+    assert not eligible(min_tokens - 1)
+    assert eligible(min_tokens) and eligible(8192)
+    monkeypatch.setattr(flydsl_moe, "aiter_a16", lambda: None)
+    assert not eligible(8192)
+
+    def unexpected(*args):
+        raise AssertionError("ran on FlyDSL")
+
+    monkeypatch.setattr(flydsl_moe, "aiter_a16", lambda: object())
+    monkeypatch.setattr(flydsl_moe, "experts_forward", unexpected)
+    x = torch.randn(1024, 512, device="cuda").bfloat16()
+    for fmt, a16 in (("nvfp4", False), ("mxfp8", True)):
+        _build_moe(fmt, _random_moe_weights(fmt), a16)(x)

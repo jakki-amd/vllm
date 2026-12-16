@@ -34,7 +34,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 
-from .ops import nvfp4_bmm, triton_bmm
+from .ops import flydsl_moe, nvfp4_bmm, triton_bmm
 from .ops.activation import swiglu_quantize
 from .ops.moe import NUM_COUNTERS, combine, route
 from .ops.nvfp4 import nvfp4_quantize
@@ -289,7 +289,11 @@ class Inkling2Experts(nn.Module):
         """`routing` is from `ops.moe.route`, and for MXFP8 `quantized` (`x`
         in the expert layout) too; NVFP4 quantizes `x` per token here. The
         routing weight is applied inside the SwiGLU, before the down
-        projection."""
+        projection. NVFP4 experts with bf16 activations run large batches
+        on AITER FlyDSL when it takes NVFP4 (`ops.flydsl_moe`)."""
+        if self.nvfp4 and self.bf16_activations and flydsl_moe.eligible(self, x, plan):
+            out = flydsl_moe.experts_forward(self, x, routing, plan)
+            return out if self.ep_size == 1 else tensor_model_parallel_all_reduce(out)
         src2dst, gammas, rows, tiles = routing
         m = plan.max_ctas
         if self.bf16_activations:
