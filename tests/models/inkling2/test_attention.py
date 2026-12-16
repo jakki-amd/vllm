@@ -29,6 +29,15 @@ requires_rocm = pytest.mark.skipif(
     not _rocm_supported,
     reason="ROCm Triton attention requires gfx942, gfx950 or RDNA4",
 )
+if _rocm_supported:
+    from vllm.platforms.rocm import on_gfx950
+
+    _gfx950 = on_gfx950()
+else:
+    _gfx950 = False
+requires_gfx950 = pytest.mark.skipif(
+    not _gfx950, reason="The Gluon relative-attention extend kernel is gfx950's"
+)
 requires_rel_attention = pytest.mark.skipif(
     not (_sm90 or _rocm_supported),
     reason="Inkling2 attention requires Hopper, Blackwell, gfx942, gfx950 or RDNA4",
@@ -738,16 +747,18 @@ def test_inkling2_reload_refills_rel_proj(is_local):
 
 @requires_rocm
 @pytest.mark.parametrize(
-    "seqs,num_splits",
+    "seqs,num_splits,block_size",
     [
-        ([(1, 3000), (1, 1500)], 1),
-        ([(1, 3000), (1, 1500)], 9),
+        ([(1, 3000), (1, 1500)], 1, 16),
+        ([(1, 3000), (1, 1500)], 9, 16),
         # 0: the query tiles of `gated_rel_attention`.
-        ([(200, 3000), (37, 2100)], 0),
+        ([(200, 3000), (37, 2100)], 0, 16),
+        # Pages the gfx950 Gluon extend kernel takes.
+        ([(200, 3000), (37, 2100)], 0, 64),
     ],
 )
 @torch.inference_mode()
-def test_inkling2_window_skips_expired_pages(seqs, num_splits):
+def test_inkling2_window_skips_expired_pages(seqs, num_splits, block_size):
     """A local layer's window starts mid key block here. The pages before it
     may have been freed (to the null block, or reused): their NaNs must not
     reach the output."""
@@ -757,7 +768,7 @@ def test_inkling2_window_skips_expired_pages(seqs, num_splits):
     )
 
     torch.manual_seed(0)
-    block_size, window = 16, REL_EXTENT - 1
+    window = REL_EXTENT - 1
     batch = _paged_batch(seqs, 24, 8, block_size)
     expected = _gated_reference(batch, seqs, window)
     # Whole expired pages map to the null block; the window's first page
@@ -814,15 +825,16 @@ def test_inkling2_window_skips_expired_pages(seqs, num_splits):
 
 @requires_rocm
 @pytest.mark.parametrize("window_left", [None, REL_EXTENT - 1])
+@pytest.mark.parametrize("block_size", [16, 64])
 @torch.inference_mode()
-def test_inkling2_gated_rel_attention_zeroes_padding(window_left):
+def test_inkling2_gated_rel_attention_zeroes_padding(window_left, block_size):
     """Padding tokens come out zero even with a NaN gate and sink, as in a
     batch padded to a CUDA graph's size."""
     from vllm.models.inkling2.amd.ops.attention import gated_rel_attention
 
     torch.manual_seed(0)
     seqs = [(37, 37), (200, 1700)]
-    batch = _paged_batch(seqs, 24, 8, 16, num_padding=5)
+    batch = _paged_batch(seqs, 24, 8, block_size, num_padding=5)
     out = torch.full_like(batch.gate, float("nan"))
     gated_rel_attention(
         batch.q,
@@ -839,6 +851,91 @@ def test_inkling2_gated_rel_attention_zeroes_padding(window_left):
         num_actual_tokens=batch.num_tokens,
         softmax_scale=HEAD_DIM**-0.5,
         window=-1 if window_left is None else window_left,
+    )
+    nt = batch.num_tokens
+    expected = _gated_reference(batch, seqs, window_left)
+    torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
+    assert (out[nt:] == 0).all()
+
+
+@requires_gfx950
+@pytest.mark.parametrize(
+    "window_left,rel_cols,covered",
+    [(-1, 1280, True), (1023, 1280, True), (1025, 1280, True), (1026, 1280, False)],
+)
+def test_sheared_window_ok(window_left, rel_cols, covered):
+    """The sheared columns cover a window of up to `rel_cols - 255` keys
+    before a query tile's first row; full layers always."""
+    from vllm.models.inkling.amd.ops.gluon.rel_mha_extend_gfx950 import (
+        sheared_window_ok,
+    )
+
+    assert sheared_window_ok(window_left, rel_cols) is covered
+
+
+@requires_rocm
+@pytest.mark.parametrize(
+    "block_size,max_seqlen_q,window_left,expected",
+    [
+        (64, 200, -1, True),
+        (64, 8, REL_EXTENT - 1, True),
+        (16, 200, -1, False),
+        (64, 1, -1, False),
+        (64, 200, REL_EXTENT + 2, False),
+    ],
+)
+def test_inkling2_gluon_extend_dispatch(
+    block_size, max_seqlen_q, window_left, expected
+):
+    """gfx950 runs prefill and verify batches on the Gluon extend kernel
+    when its page sizes and the sheared columns allow; other ROCm GPUs
+    never do."""
+    from vllm.models.inkling2.amd.ops import attention
+
+    q = torch.empty(4, 24, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    key_cache = torch.empty(2, block_size, 8, HEAD_DIM, device="cuda").bfloat16()
+    sheared = torch.empty(132, 24, REL_EXTENT + 256, device="cuda").bfloat16()
+    takes = attention._gluon_extend_takes(
+        q, key_cache, sheared, max_seqlen_q, window_left
+    )
+    assert takes is (expected and _gfx950)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("scenario", ["prefill", "chunked_prefill"])
+@pytest.mark.parametrize("window_left", [None, REL_EXTENT - 1])
+@pytest.mark.parametrize("block_size", [64, 128])
+@torch.inference_mode()
+def test_inkling2_gluon_extend_matches_reference(scenario, window_left, block_size):
+    """On gfx950, `gated_rel_attention` of prefill batches runs the Gluon
+    extend kernel, which reads the sheared relative logits."""
+    from vllm.models.inkling2.amd.ops import attention
+
+    torch.manual_seed(0)
+    seqs = SCENARIOS[scenario]
+    batch = _paged_batch(seqs, 24, 8, block_size, num_padding=3)
+    window = -1 if window_left is None else window_left
+    rel_in = shear_rel_logits(batch.rel_logits, seqs, 128, window_left is not None)
+    max_seqlen_q = max(q_len for q_len, _ in seqs)
+    assert attention._gluon_extend_takes(
+        batch.q, batch.key_cache, rel_in, max_seqlen_q, window
+    )
+    out = torch.full_like(batch.gate, float("nan"))
+    attention.gated_rel_attention(
+        batch.q,
+        batch.key_cache,
+        batch.value_cache,
+        rel_in,
+        batch.gate,
+        batch.sinks,
+        out,
+        block_table=batch.block_table,
+        cache_seqlens=batch.seq_lens,
+        cu_seqlens_q=batch.cu_seqlens_q,
+        max_seqlen_q=max_seqlen_q,
+        num_actual_tokens=batch.num_tokens,
+        softmax_scale=HEAD_DIM**-0.5,
+        window=window,
     )
     nt = batch.num_tokens
     expected = _gated_reference(batch, seqs, window_left)

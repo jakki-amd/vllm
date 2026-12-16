@@ -10,6 +10,9 @@ to its last query. Decode and verify batches split those keys over several
 programs (split-KV) and merge the partial outputs in a second launch.
 """
 
+import functools
+from types import ModuleType
+
 import torch
 
 from vllm.triton_utils import tl, tldevice, triton
@@ -247,7 +250,23 @@ def gated_rel_attention(
 ) -> None:
     """Write the gated bf16 `(T, H * D)` attention output (`gate_sink` of
     `rel_attention`) to `result`. Tokens after the last request's are
-    zeroed: `gate_sink` reads their count from `cu_seqlens_q`."""
+    zeroed: `gate_sink` reads their count from `cu_seqlens_q`. On gfx950,
+    batches the Gluon extend kernel takes run on it instead."""
+    if _gluon_extend_takes(q, key_cache, sheared_bias, max_seqlen_q, window):
+        out, lse = _gluon_rel_attention(
+            q,
+            key_cache,
+            value_cache,
+            sheared_bias,
+            block_table=block_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q,
+            softmax_scale=softmax_scale,
+            window=window,
+        )
+        gate_sink(out, gate, lse, sinks, result, cu_seqlens_q=cu_seqlens_q)
+        return
     num_tokens, num_heads = q.shape[:2]
     nt = num_actual_tokens
     out = q.new_empty(q.shape, dtype=torch.float32)
@@ -267,6 +286,90 @@ def gated_rel_attention(
         lse=lse[:, :nt],
     )
     gate_sink(out, gate, lse.t(), sinks, result, cu_seqlens_q=cu_seqlens_q)
+
+
+# Inkling's gfx950 Gluon relative-attention extend kernel reads the sheared
+# relative logits of `attention_prologue` (`sheared_bias=True`). Its limits:
+# page sizes, head sizes and q/KV dtypes.
+_GLUON_PAGE_SIZES = (64, 128, 256)
+_GLUON_HEAD_DIMS = (64, 128)
+_GLUON_DTYPES = (torch.bfloat16, torch.float16)
+
+
+@functools.cache
+def _gluon_extend_module() -> ModuleType | None:
+    """`rel_mha_extend_gfx950` on gfx950, else None. Imported only there:
+    its layouts are gfx950's."""
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        return None
+    from vllm.models.inkling.amd.ops.gluon import rel_mha_extend_gfx950
+
+    return rel_mha_extend_gfx950
+
+
+def _gluon_extend_takes(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    sheared_bias: torch.Tensor,
+    max_seqlen_q: int,
+    window: int,
+) -> bool:
+    """Whether the gfx950 Gluon extend kernel runs this batch: prefill or
+    verify queries (more than one token per request), its page sizes, head
+    sizes and dtypes, and for local layers a window the sheared columns
+    cover."""
+    module = _gluon_extend_module()
+    return (
+        module is not None
+        and max_seqlen_q > 1
+        and q.dtype in _GLUON_DTYPES
+        and key_cache.dtype == q.dtype
+        and key_cache.shape[1] in _GLUON_PAGE_SIZES
+        and q.shape[2] in _GLUON_HEAD_DIMS
+        and sheared_bias.shape[1] == q.shape[1]
+        and sheared_bias.stride(2) == 1
+        and sheared_bias.shape[2] % 128 == 0
+        and module.sheared_window_ok(window, sheared_bias.shape[2])
+    )
+
+
+def _gluon_rel_attention(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    sheared_bias: torch.Tensor,
+    *,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    max_seqlen_q: int,
+    softmax_scale: float,
+    window: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`rel_attention` on the gfx950 Gluon extend kernel: the fp32
+    `(T, H, D)` output and its natural-log LSE `(T, H)`. Rows after the last
+    request's are not written."""
+    module = _gluon_extend_module()
+    assert module is not None
+    out = q.new_empty(q.shape, dtype=torch.float32)
+    return module.gluon_rel_mha_extend_gfx950(
+        q,
+        cu_seqlens_q,
+        cu_seqlens_q,
+        key_cache,
+        value_cache,
+        block_table,
+        cache_seqlens,
+        window_left=window,
+        return_lse=True,
+        max_seqlen_q=max_seqlen_q,
+        rel_logits=sheared_bias,
+        softmax_scale=softmax_scale,
+        out=out,
+        sheared_bias=True,
+    )
 
 
 def max_split_query_len(num_heads: int, num_kv_heads: int) -> int:

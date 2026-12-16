@@ -105,6 +105,7 @@ class ExtendConfig:
     WINDOW_LEFT: gl.constexpr
     REL_EXTENT: gl.constexpr
     REL_BIAS_QK_SCALE: gl.constexpr
+    SHEARED: gl.constexpr
     q_strides: InputStrides
     rel_strides: InputStrides
     k_strides: PagedKVStrides
@@ -137,6 +138,7 @@ class ExtendConfig:
         REL_EXTENT,
         REL_BIAS_QK_SCALE,
         IS_FP8,
+        SHEARED,
         q_strides,
         rel_strides,
         k_strides,
@@ -192,6 +194,7 @@ class ExtendConfig:
         self.WINDOW_LEFT = gl.constexpr(WINDOW_LEFT)
         self.REL_EXTENT = gl.constexpr(REL_EXTENT)
         self.REL_BIAS_QK_SCALE = gl.constexpr(REL_BIAS_QK_SCALE)
+        self.SHEARED = gl.constexpr(SHEARED)
         self.q_strides = q_strides
         self.rel_strides = rel_strides
         self.k_strides = k_strides
@@ -375,6 +378,18 @@ class ExtendProgram:
         return v_smem.load(cfg.v_layout)
 
     @gluon.jit
+    def zero_v_outside(self, v, start_n, kv_lo):
+        # Masked keys get probability 0, but 0 * NaN is NaN in the PV MFMA:
+        # zero the V rows of keys before `kv_lo` (a window's expired keys,
+        # whose pages may be freed or reused) or past the cache length.
+        cfg = self.cfg
+        offs_n = start_n + gl.arange(
+            0, cfg.BLOCK_N, layout=gl.SliceLayout(1, cfg.v_layout)
+        )
+        live = (offs_n >= kv_lo) & (offs_n < self.cache_len)
+        return gl.where(live[:, None], v, gl.zeros_like(v))
+
+    @gluon.jit
     def compute_qk(self, q, k):
         cfg = self.cfg
         qk = gl.zeros(
@@ -391,10 +406,23 @@ class ExtendProgram:
         offs_n_abs = start_n + gl.arange(
             0, cfg.BLOCK_N, layout=gl.SliceLayout(0, cfg.qk_layout)
         )
-        q_pos = self.prefix + offs_m
-        rel_dist = q_pos[:, None] - offs_n_abs[None, :]
-        rel_valid = (rel_dist >= 0) & (rel_dist < cfg.REL_EXTENT)
-        rel_idx = gl.where(rel_dist >= 0, rel_dist, 0)
+        if cfg.SHEARED:
+            # Inkling2's sheared layout (`attention_prologue`): REL_EXTENT
+            # (E + 256) columns per token and head, column c holding key
+            # key0 + c, where key0 starts the REL_EXTENT keys that end at the
+            # key blocks of the token's 128-token query tile. Keys before
+            # key0 carry no bias, as `_rel_attention_kernel` reads it.
+            tile_end = (offs_m // 128 + 1) * 128
+            tile_end = gl.where(tile_end < self.seq_len, tile_end, self.seq_len)
+            key0 = (self.prefix + tile_end + 127) // 128 * 128 - cfg.REL_EXTENT
+            rel_col = offs_n_abs[None, :] - key0[:, None]
+            rel_valid = (rel_col >= 0) & (rel_col < cfg.REL_EXTENT)
+            rel_idx = gl.where(rel_col >= 0, rel_col, 0)
+        else:
+            q_pos = self.prefix + offs_m
+            rel_dist = q_pos[:, None] - offs_n_abs[None, :]
+            rel_valid = (rel_dist >= 0) & (rel_dist < cfg.REL_EXTENT)
+            rel_idx = gl.where(rel_dist >= 0, rel_dist, 0)
         rel_idx = gl.where(rel_idx < cfg.REL_EXTENT, rel_idx, cfg.REL_EXTENT - 1)
         offsets = cfg.rel_strides.offsets(
             self.seq_base + offs_m[:, None], self.q_head, rel_idx
@@ -533,6 +561,7 @@ def _rel_mha_extend_fp16(
     REL_EXTENT: gl.constexpr,
     REL_BIAS_QK_SCALE: gl.constexpr,
     IS_FP8: gl.constexpr,
+    SHEARED_BIAS: gl.constexpr,
 ):
     cfg = ExtendConfig(
         N_HEADS,
@@ -549,6 +578,7 @@ def _rel_mha_extend_fp16(
         REL_EXTENT,
         REL_BIAS_QK_SCALE,
         IS_FP8,
+        SHEARED_BIAS,
         InputStrides(Q_STRIDE_T, Q_STRIDE_H, Q_STRIDE_D),
         InputStrides(REL_STRIDE_T, REL_STRIDE_H, REL_STRIDE_E),
         PagedKVStrides(K_STRIDE_B, K_STRIDE_P, K_STRIDE_H, K_STRIDE_D),
@@ -597,9 +627,10 @@ def _rel_mha_extend_fp16(
     # form clamps to 0 without the shadowed builtin max().
     if cfg.WINDOW_LEFT >= 0:
         pos_top = program.prefix + program.q_start
-        kv_start = pos_top - min(pos_top, cfg.WINDOW_LEFT)
-        kv_start = (kv_start // cfg.BLOCK_N) * cfg.BLOCK_N
+        kv_lo = pos_top - min(pos_top, cfg.WINDOW_LEFT)
+        kv_start = (kv_lo // cfg.BLOCK_N) * cfg.BLOCK_N
     else:
+        kv_lo = 0
         kv_start = 0
 
     for start_n in range(kv_start, kv_end, cfg.BLOCK_N):
@@ -640,6 +671,8 @@ def _rel_mha_extend_fp16(
 
         async_copy.wait_group(0)
         v = program.shared_load_v(v_smem)
+        if start_n < kv_lo or start_n + cfg.BLOCK_N > program.cache_len:
+            v = program.zero_v_outside(v, start_n, kv_lo)
         acc = program.compute_pv(p, v, acc)
 
     denom = gl.where(l_i > 0.0, l_i, 1.0)
@@ -647,6 +680,20 @@ def _rel_mha_extend_fp16(
     output = gl.convert_layout(output, cfg.store_layout)
     program.store_output(output)
     program.store_lse(l_i, m_i)
+
+
+def sheared_window_ok(window_left: int, rel_cols: int) -> bool:
+    """Whether Inkling2's sheared relative logits (`rel_cols` columns,
+    E + 256) hold a column for every key of a `window_left` window.
+
+    A token's column 0 is key0 = roundup128(prefix + tile_end) - rel_cols
+    (`apply_rel_bias`), at most prefix + tile_end + 127 - rel_cols; the
+    tile's first row sits at prefix + tile_end - 128 at the least, and its
+    window opens `window_left` keys before it. Keys before key0 carry no
+    bias (as `_rel_attention_kernel` reads them), so the window needs
+    window_left <= rel_cols - 255. Window -1 (full layers) always holds.
+    """
+    return window_left < 0 or window_left <= rel_cols - 255
 
 
 def gluon_rel_mha_extend_gfx950(
@@ -667,6 +714,7 @@ def gluon_rel_mha_extend_gfx950(
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    sheared_bias: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     assert rel_logits is not None
     head_dim = q.shape[2]
@@ -693,6 +741,18 @@ def gluon_rel_mha_extend_gfx950(
             "gfx950 Gluon relative-attention extend requires page size "
             f"64, 128, or 256; got {page_size}"
         )
+    if sheared_bias:
+        # Inkling2's sheared relative logits (`attention_prologue`): the
+        # extent passed is the padded column count E + 256. Full-attention
+        # layers, and local layers whose window the columns cover
+        # (`sheared_window_ok`); `out` may be fp32 (the store casts to its
+        # dtype).
+        assert sheared_window_ok(window_left, rel_logits.shape[2]), (
+            "sheared relative logits: the window exceeds the columns"
+        )
+        assert rel_logits.shape[1] == n_heads and rel_logits.stride(2) == 1
+        assert rel_logits.shape[2] % 128 == 0
+        assert out is None or (out.shape == q.shape and out.is_contiguous())
     output = (
         torch.empty(q.shape, device=q.device, dtype=out_dtype) if out is None else out
     )
@@ -742,6 +802,7 @@ def gluon_rel_mha_extend_gfx950(
         rel_logits.shape[2],
         rel_bias_qk_scale,
         is_fp8,
+        sheared_bias,
         num_warps=num_warps,
     )
     if return_lse:
